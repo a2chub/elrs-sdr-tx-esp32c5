@@ -193,7 +193,7 @@ static void run_hardware_bench(void)
     size_t n_bits = flrc_build_f1000_air_bits(s_elrs.flrc_sync_word, s_elrs.crc_init, ota_pkt,
                                               s_agc_pre_bits, s_crc_quirk, freq_bits);
     int64_t t1 = esp_timer_get_time();
-    bool plan_ok = (plan != NULL) && flrc_tx_prepare_plan(&s_modem_pos, freq_bits, n_bits, plan);
+    bool plan_ok = (plan != NULL) && flrc_tx_prepare_plan(&s_modem_pos, freq_bits, n_bits, 0U, plan);
     int64_t t2 = esp_timer_get_time();
     size_t n_samples = 0;
     uint32_t prefix_phase = 0;
@@ -370,7 +370,11 @@ static void rf_scheduler_task(void *arg)
             uint8_t pre_bits = s_agc_pre_bits;
             size_t n_bits = flrc_build_f1000_air_bits(s_elrs.flrc_sync_word, s_elrs.crc_init,
                                                       ota_pkt, pre_bits, s_crc_quirk, freq_bits);
-            bool plan_ok = flrc_tx_prepare_plan(modem, freq_bits, n_bits, plan);
+            bool cache_hit = (cached_modem == modem) &&
+                             (cached_sync == s_elrs.flrc_sync_word) &&
+                             (cached_pre == pre_bits);
+            size_t plan_start = cache_hit ? cached_prefix_5m : 0U;
+            bool plan_ok = flrc_tx_prepare_plan(modem, freq_bits, n_bits, plan_start, plan);
 
             /* Wait for previous DAC burst to release SRAM Bank 1 */
             if (dac_inflight) {
@@ -381,9 +385,6 @@ static void rf_scheduler_task(void *arg)
             /* STAGE 2: Fast IRAM LUT expand (reuse constant prefix if same modem/UID/preamble) */
             size_t n_samples = 0;
             if (plan_ok) {
-                bool cache_hit = (cached_modem == modem) &&
-                                 (cached_sync == s_elrs.flrc_sync_word) &&
-                                 (cached_pre == pre_bits);
                 if (!cache_hit) {
                     n_samples = flrc_tx_expand_plan_40msps(modem, plan, 0U, 0U,
                                                            c5_sdr_iq_buffer(), C5_SDR_MAX_IQ_WORDS, NULL);

@@ -66,7 +66,7 @@ void flrc_tx_modem_init(flrc_tx_modem_t *m, int32_t if_hz, uint16_t dac_peak, ui
  * Stage 2 (fast IRAM write to SRAM Bank 1): expand LUT words from skip_5m..n_5m. */
 bool flrc_tx_prepare_plan(const flrc_tx_modem_t *m,
                           const uint8_t *freq_bits, size_t n_bits,
-                          flrc_tx_plan_t *plan);
+                          size_t start_5m, flrc_tx_plan_t *plan);
 
 size_t flrc_tx_expand_plan_40msps(const flrc_tx_modem_t *m,
                                   const flrc_tx_plan_t *plan,

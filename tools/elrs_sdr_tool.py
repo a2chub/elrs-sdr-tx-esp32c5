@@ -130,7 +130,7 @@ def open_serial(port: str, timeout: float = 0.2) -> serial.Serial:
 def send_cli(port: str, command: str, wait_s: float = 1.0) -> str:
     with open_serial(port, timeout=0.1) as ser:
         ser.reset_input_buffer()
-        ser.write((command.strip() + "\n").encode("ascii"))
+        ser.write(("\n" + command.strip() + "\n").encode("ascii"))
         ser.flush()
         out = bytearray()
         deadline = time.monotonic() + wait_s

@@ -66,7 +66,7 @@ void flrc_tx_modem_init(flrc_tx_modem_t *m, int32_t if_hz, uint16_t dac_peak, ui
  */
 MODEM_IRAM bool flrc_tx_prepare_plan(const flrc_tx_modem_t *m,
                                      const uint8_t *freq_bits, size_t n_bits,
-                                     flrc_tx_plan_t *plan)
+                                     size_t start_5m, flrc_tx_plan_t *plan)
 {
     if (m == NULL || freq_bits == NULL || plan == NULL || n_bits == 0U) {
         return false;
@@ -78,17 +78,25 @@ MODEM_IRAM bool flrc_tx_prepare_plan(const flrc_tx_modem_t *m,
     if (n_out > FLRC_TX_MAX_SAMPLES || n_5m > 2048U || n_5m < 8U) {
         return false;
     }
+    if (start_5m > n_5m) {
+        start_5m = 0U;
+    }
 
     const int32_t dphase_if = (int32_t)(((int64_t)m->if_hz * 4294967296LL) / (int64_t)FLRC_TX_FS_HZ);
     const int32_t dphase_df_unit = 68157;
 
+    /* Only need NRZ samples from max(0, start_5m - 3) to n_5m + 2 for 7-tap Gaussian FIR */
     int8_t nrz_pad[2056];
     int8_t *nrz = &nrz_pad[3];
 
-    uint32_t acc_num = 0;
-    size_t bit_idx = 0;
+    size_t nrz_begin = (start_5m >= 3U) ? (start_5m - 3U) : 0U;
+    uint32_t total_num = (uint32_t)nrz_begin * 13U;
+    size_t bit_idx = total_num / 100U;
+    uint32_t acc_num = total_num % 100U;
     const size_t last_bit = n_bits - 1U;
-    for (size_t k = 0; k < n_5m; ++k) {
+    if (bit_idx > last_bit) bit_idx = last_bit;
+
+    for (size_t k = nrz_begin; k < n_5m; ++k) {
         nrz[k] = freq_bits[bit_idx] ? 1 : -1;
         acc_num += 13U;
         if (acc_num >= 100U) {
@@ -98,18 +106,20 @@ MODEM_IRAM bool flrc_tx_prepare_plan(const flrc_tx_modem_t *m,
             }
         }
     }
-    nrz[-3] = nrz[-2] = nrz[-1] = nrz[0];
+    if (nrz_begin == 0U) {
+        nrz[-3] = nrz[-2] = nrz[-1] = nrz[0];
+    }
     nrz[n_5m] = nrz[n_5m + 1U] = nrz[n_5m + 2U] = nrz[n_5m - 1U];
 
     uint32_t *dphi = plan->dphi_5m;
     if (m->bt_mode == 0U) {
         const uint32_t dphi_pos = (uint32_t)(dphase_if + 256 * dphase_df_unit);
         const uint32_t dphi_neg = (uint32_t)(dphase_if - 256 * dphase_df_unit);
-        for (size_t k = 0; k < n_5m; ++k) {
+        for (size_t k = start_5m; k < n_5m; ++k) {
             dphi[k] = (nrz[k] > 0) ? dphi_pos : dphi_neg;
         }
     } else {
-        for (size_t k = 0; k < n_5m; ++k) {
+        for (size_t k = start_5m; k < n_5m; ++k) {
             int32_t shaped_q8 = 3  * ((int32_t)nrz[k - 3] + (int32_t)nrz[k + 3])
                               + 21 * ((int32_t)nrz[k - 2] + (int32_t)nrz[k + 2])
                               + 61 * ((int32_t)nrz[k - 1] + (int32_t)nrz[k + 1])
@@ -190,7 +200,7 @@ size_t flrc_tx_render_40msps(const flrc_tx_modem_t *m,
                              uint32_t *out_iq_words, size_t max_samples)
 {
     flrc_tx_plan_t plan;
-    if (!flrc_tx_prepare_plan(m, freq_bits, n_bits, &plan)) {
+    if (!flrc_tx_prepare_plan(m, freq_bits, n_bits, 0U, &plan)) {
         return 0;
     }
     return flrc_tx_expand_plan_40msps(m, &plan, 0U, 0U, out_iq_words, max_samples, NULL);
