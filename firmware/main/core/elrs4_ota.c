@@ -300,7 +300,9 @@ bool elrs4_tx_is_tlm_slot(const elrs4_tx_state_t *st)
 void elrs4_tx_advance_slot(elrs4_tx_state_t *st)
 {
     st->ota_nonce = (uint8_t)(st->ota_nonce + 1U);
-    if (((st->ota_nonce + 1U) % ELRS4_FHSS_HOP_INTERVAL) == 0U) {
+    /* Matches ExpressLRS TXdoneISR: hop happens after sending odd nonce (1, 3, 5, ...),
+     * i.e. when the new nonce entering the slot is even (2, 4, 6, ...). */
+    if ((st->ota_nonce % ELRS4_FHSS_HOP_INTERVAL) == 0U) {
         st->fhss_ptr = (uint8_t)((st->fhss_ptr + 1U) % ELRS4_FHSS_SEQ_LEN);
     }
 }
@@ -435,10 +437,11 @@ static void stubborn_rx_feed(elrs4_stubborn_rx_t *rx, uint8_t pkg_idx,
     }
 }
 
-bool elrs4_process_dl_packet(elrs4_tx_state_t *st,
-                             const uint8_t pkt[ELRS4_OTA4_PACKET_SIZE],
-                             uint8_t out_crsf[ELRS4_CRSF_MAX_FRAME],
-                             uint8_t *out_crsf_len)
+bool elrs4_process_dl_packet_nonce(elrs4_tx_state_t *st,
+                                   const uint8_t pkt[ELRS4_OTA4_PACKET_SIZE],
+                                   uint8_t rx_nonce,
+                                   uint8_t out_crsf[ELRS4_CRSF_MAX_FRAME],
+                                   uint8_t *out_crsf_len)
 {
     if (out_crsf_len != NULL) {
         *out_crsf_len = 0;
@@ -451,7 +454,7 @@ bool elrs4_process_dl_packet(elrs4_tx_state_t *st,
     uint16_t rx_crc = (uint16_t)((((uint16_t)(tmp[0] >> 2)) << 8) | tmp[7]);
     tmp[0] = pkt_type;
 
-    uint16_t calc_crc = elrs4_ota4_crc14(tmp, (uint16_t)(st->crc_init ^ st->ota_nonce));
+    uint16_t calc_crc = elrs4_ota4_crc14(tmp, (uint16_t)(st->crc_init ^ rx_nonce));
     if (rx_crc != calc_crc) {
         st->rx_crc_errors++;
         return false;
@@ -502,4 +505,12 @@ bool elrs4_process_dl_packet(elrs4_tx_state_t *st,
     }
 
     return true;
+}
+
+bool elrs4_process_dl_packet(elrs4_tx_state_t *st,
+                             const uint8_t pkt[ELRS4_OTA4_PACKET_SIZE],
+                             uint8_t out_crsf[ELRS4_CRSF_MAX_FRAME],
+                             uint8_t *out_crsf_len)
+{
+    return elrs4_process_dl_packet_nonce(st, pkt, st->ota_nonce, out_crsf, out_crsf_len);
 }

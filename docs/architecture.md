@@ -76,15 +76,16 @@ ESP32-C5 のモデムダンプエンジンは、128 KiB 単位の SRAM ブロッ
 
 ### 2.4 PHY 制御と TX / RX / LO チューニング手順
 
-1. **初期化**: `esp_wifi_init` → `esp_wifi_start`（省電力無効）で RF アナログ部・PLL キャリブレーションを完了後、スキャン/接続を行わずモデムを専有。
-2. **TX チェーン有効化**:
-   - `esp_phy_wifi_tx_tone(1, lo_mhz, backoff)` により PBUS デバッグモード・TX PA/DAC/PLL を起動。
-   - 直後に `phy_stop_tx_tone(1)` を呼び、CW トーン発生器のみを停止して DAC 入力をデータパス（ダンプエンジン）へ引き渡す。
+1. **初期化**: `esp_wifi_init` → `esp_wifi_start`（省電力無効）＋`esp_wifi_set_promiscuous(true)`＋`esp_wifi_set_channel(1)`＋PBUS RX 有効化により RF アナログ部・PLL キャリブレーションおよび RX ADC クロックを起動。
+2. **初回 TX チェーン有効化**:
+   - 初回のみ `esp_phy_wifi_tx_tone(1, lo_mhz, backoff)` により TX PA/DAC/PLL を起動し、直後に `phy_stop_tx_tone(1)` で CW トーンを停止してダンプエンジンへ引き渡す。
 3. **高速 LO 周波数移動（FHSS ホッピング）**:
-   - TX チェーンを維持したまま `phy_set_rf_freq_offset(phy_param[49], target_mhz, offset_khz)` により PLL を移動する。
-   - さらに 40 MS/s DAC の複素デジタル IF（既定 `+1.4 MHz` または `+2.4 MHz`）を組み合わせることで、LO リークおよび鏡像スプリアスからチャネルを明確に分離する。
-4. **半二重 TX ↔ RX 切替（双方向テレメトリ）**:
-   - 送信完了後、テレメトリ受信スロットでは `esp_phy_wifi_tx_tone(0, ...)` または PBUS 高速切替（`phy_pbus_xpd_tx_off` / `phy_pbus_xpd_rx_on(1)` / `phy_set_rxclk_en(1)`）により受信側へ遷移し、`4 MS/s`（`RATE` インデックス 5）で RX キャプチャを実行する。
+   - TX チェーンを維持したまま `phy_set_rf_freq_offset(phy_param[49], target_mhz, offset_khz)` により平均 **`379 µs`** で PLL を移動する。
+   - 40 MS/s DAC の複素デジタル IF（`+1.4 MHz` / 低端 `-1.6 MHz`）により LO リークからチャネルを分離し、SX1280 実機と安定ロックを実現。
+4. **超高速半二重 TX ↔ RX 切替（`TLM 1:2` ゼロオーバーラン）**:
+   - **TX → RX (`c5_sdr_tx_to_rx_fast`, `452 µs`)**: `phy_start_tx_tone_step(0)` → `phy_txcal_work_mode()` → PBUS RX 有効化 → `phy_set_rf_freq_offset()`。
+   - **RX → TX (`c5_sdr_rx_to_tx_fast`, `39 µs`)**: `FHSShopInterval=2` により直前 RX と同一周波数のため PLL 変更を省略し、`phy_txcal_debuge_mode_new()` + `phy_set_chan_interp()` + `phy_start_tx_tone_step(1)` + `phy_stop_tx_tone(1)` のみで 39 µs 復帰。
+   - 2.4 GHz RX ベースバンドはハードウェア I/Q 反転のため `-IF` でダウンコンバートする。
 
 ---
 
@@ -96,24 +97,27 @@ ExpressLRS 4.x F1000（`RATE_FLRC_2G4_1000HZ`）の 1 パケット構成：
 
 | フィールド | ビット数 | 備考 |
 |---|---|---|
-| AGC Preamble | 32 bits（標準） / **24 bits（1 バンク収容モード）** | `1010...` 交互列 |
+| AGC Preamble | 32 bits（標準） / **16 bits（既定・実機実証済み）** / 24 bits | `1010...` 交互列 |
 | FLRC Preamble | 21 bits | 固定 `0x1E4D25` |
 | Sync Word | 32 bits | UID 由来 32-bit（SX1280 Errata 16.4 対応） |
 | 符号化ペイロード＋CRC24＋Tail | 188 bits | CR 1/2: `2 × (64 + 24 + 6)` |
-| **合計（AGC 32 bits）** | **273 bits** | **420.00 µs** @ 650 kbps → 40 MS/s で **16,800 samples**（16,383 超過） |
-| **合計（AGC 24 bits）** | **265 bits** | **407.69 µs** @ 650 kbps → 40 MS/s で **16,308 samples**（**1 バンク収容可**） |
+| **合計（AGC 24 bits）** | **265 bits** | **407.69 µs** @ 650 kbps → 40 MS/s で **16,308 samples**（1 バンク収容可） |
+| **合計（AGC 16 bits, 既定）** | **257 bits** | **395.38 µs** @ 650 kbps → 40 MS/s で **15,816 samples**（**半二重マージン最大・Air65 II 実機ロック確認済み**） |
 
 > [!IMPORTANT]
 > **1 バンク（16,383 ワード）ワンショット送信のための設計判断**
-> ESP32-C5 ダンプエンジンの 40 MS/s 最大長は `16,383 / 40 MHz = 409.575 µs` です。標準の AGC Preamble 32 bits そのままでは 10.4 µs はみ出しますが、AGC Preamble を **24 bits**（設定変更可能: 16/20/24 bits）とすることで、オンエア長は **407.69 µs（16,308 samples）** となり、ランプアップ/ダウンを含めて単一バンクでシームレス（ギャップ 0 µs）に 1 ショット送信可能です。`zsdr` の SX1280 実機検証でも 16 bits 以上で高い同期率が確認されています。
+> ESP32-C5 ダンプエンジンの 40 MS/s 最大長は `16,383 / 40 MHz = 409.575 µs` です。AGC Preamble を既定 **16 bits**（CLI で `16` / `20` / `24` 切替可）とすることで、オンエア長は **395.38 µs（15,816 samples）** となり、単一バンクでギャップ 0 µs 送信しつつ半二重 TX→RX 切替マージンを最大化できます。BetaFPV Air65 II（SX1280, ELRS 4.1）実機で `lq=97` の安定ロックを確認済みです。
 
-### 3.2 1 ms スロット（1000 Hz）内の処理予算
+### 3.2 実測タイミング予算（`TLM 1:2` ゼロオーバーラン動作）
 
-| フェーズ | 想定所要時間 | 備考 |
+| フェーズ | 実測所要時間 | 高速化手法 |
 |---|---|---|
-| ① パケット生成＋40 MS/s I/Q レンダリング | ~150–250 µs | 固定小数点 LUT + 位相アキュムレータで高速化 |
-| ② FHSS PLL リチューン（2 パケットに 1 回） | 実測確認中 | `phy_set_rf_freq_offset()` の実測時間を `hardware-bench-log.md` に記録 |
-| ③ ダンプエンジン 40 MS/s ワンショット送信 | 408 µs | ハードウェア自律実行（CPU は次パケット準備に並行利用可能） |
-| ④ 余裕時間 | ~340 µs | USB 処理・ジッタ吸収・テレメトリスロット準備 |
+| ① TX パケット符号化＋5 MS/s 計画 (`plan_tail`) | `110 µs` | 7-tap 128-entry `dphi_lut` (IRAM) + プレフィックス再利用 |
+| ② 40 MS/s LUT 展開 (`expand_tail`) | `328 µs` | SRAM Block 2 定数プレフィックスキャッシュ (`memcpy 15 µs`) + 256-LUT |
+| ③ ダンプエンジン 40 MS/s ワンショット送信 | `397 µs` | ハードウェア非同期実行（裏で CPU が並行稼働） |
+| ④ 半二重 TX → RX 切替 (`tx_to_rx_fast`) | `452 µs` | `phy_txcal_work_mode` + PBUS + `phy_set_rf_freq_offset` |
+| ⑤ 4 MS/s RX 捕捉 (1,920 samples) | `482 µs` | Air65 II 返信バースト (`sync=279..520`) 全包含 |
+| ⑥ 半二重 RX → TX 復帰 (`rx_to_tx_fast`) | **`39 µs`** | 同一チャネル PLL 無変更復帰 (`phy_txcal_debuge_mode_new`) |
+| ⑦ 4 MS/s FLRC 復調 (`flrc_rx_demod_step`) | `789 µs`（空振り）/ `1,490 µs`（ヒット） | 遅延 `atan2` + LUT POPCNT + 32-butterfly IRAM Viterbi + デッドライン厳守タイムスライス |
 
-※テレメトリ受信スロット（例: `TLM_RATIO` `1:2` / `1:4` / `1:8`）では、送信をスキップして受信ウィンドウを開きます。実機計測結果に基づき、TX↔RX 切替＋4 MS/s 捕捉＋Viterbi 復調が 1 ms 枠に収まる最適タイミングと推奨 `TLM_RATIO` を決定・記録します。
+上記により、`TLM 1:2` で **500 Hz TX ロック・オーバーラン 0.00% (`0 / 5,153 slots`)・250 Hz 連続テレメトリ捕捉復調** を単一コア ESP32-C5 上で達成しています。詳細は [docs/hardware-bench-log.md](hardware-bench-log.md) を参照してください。

@@ -2,6 +2,13 @@
 
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#define CODEC_IRAM IRAM_ATTR
+#else
+#define CODEC_IRAM
+#endif
+
 /* K=7 convolutional code polynomials:
  * state bits [5:0] hold previous 6 input bits: bit 5 = u[t-1], ..., bit 0 = u[t-6].
  * Combined 7-bit window w = (u[t] << 6) | state:
@@ -17,6 +24,34 @@ static inline uint8_t parity7(uint8_t v)
     v ^= (uint8_t)(v >> 2);
     v ^= (uint8_t)(v >> 1);
     return (uint8_t)(v & 1U);
+}
+
+/* Precomputed 256-entry byte-wise CRC-24 table and 32-entry Viterbi butterfly output table */
+static uint32_t s_crc24_tab[256];
+static uint8_t  s_vit_out0[32];
+static bool     s_codec_tables_ready = false;
+
+static void ensure_codec_tables(void)
+{
+    if (s_codec_tables_ready) {
+        return;
+    }
+    for (uint32_t i = 0; i < 256U; ++i) {
+        uint32_t reg = i << 16;
+        for (int b = 0; b < 8; ++b) {
+            if (reg & 0x800000UL) {
+                reg = ((reg << 1) ^ FLRC_CRC24_POLY) & 0xFFFFFFUL;
+            } else {
+                reg = (reg << 1) & 0xFFFFFFUL;
+            }
+        }
+        s_crc24_tab[i] = reg;
+    }
+    for (int ns = 0; ns < 32; ++ns) {
+        uint8_t w0 = (uint8_t)((ns << 1) & 0x3E); /* u = 0, p0 = (ns << 1) & 0x3E */
+        s_vit_out0[ns] = (uint8_t)((parity7(w0 & CONV_G1) << 1) | parity7(w0 & CONV_G2));
+    }
+    s_codec_tables_ready = true;
 }
 
 uint32_t flrc_apply_syncword_errata(uint32_t sync_word)
@@ -35,25 +70,21 @@ uint32_t flrc_apply_syncword_errata(uint32_t sync_word)
     return ((uint32_t)b0 << 24) | ((uint32_t)b1 << 16) | ((uint32_t)b2 << 8) | b3;
 }
 
-static uint32_t crc24_feed_bytes(uint32_t reg, const uint8_t *data, size_t len)
+CODEC_IRAM static inline uint32_t crc24_feed_bytes(uint32_t reg, const uint8_t *data, size_t len)
 {
     for (size_t i = 0; i < len; ++i) {
-        uint8_t byte = data[i];
-        for (int b = 7; b >= 0; --b) {
-            uint32_t bit = (uint32_t)((byte >> b) & 1U);
-            uint32_t top = (reg >> 23) & 1U;
-            reg = (reg << 1) & 0xFFFFFFUL;
-            if (top ^ bit) {
-                reg ^= FLRC_CRC24_POLY;
-            }
-        }
+        uint8_t idx = (uint8_t)(((reg >> 16) ^ data[i]) & 0xFFU);
+        reg = ((reg << 8) ^ s_crc24_tab[idx]) & 0xFFFFFFUL;
     }
     return reg;
 }
 
-uint32_t flrc_crc24(const uint8_t sync_bytes[4], const uint8_t *payload, size_t payload_len,
-                    uint16_t crc_seed16)
+CODEC_IRAM uint32_t flrc_crc24(const uint8_t sync_bytes[4], const uint8_t *payload, size_t payload_len,
+                               uint16_t crc_seed16)
 {
+    if (!s_codec_tables_ready) {
+        ensure_codec_tables();
+    }
     /* SX1280 / LR2021 FLRC 24-bit CRC seed: top byte defaults to 0xFF, lower 16 bits from 0x09C8..0x09C9 */
     uint32_t reg = 0xFF0000UL | (uint32_t)crc_seed16;
     if (sync_bytes != NULL) {
@@ -65,7 +96,7 @@ uint32_t flrc_crc24(const uint8_t sync_bytes[4], const uint8_t *payload, size_t 
     return reg & 0xFFFFFFUL;
 }
 
-size_t flrc_conv_encode_1_2(const uint8_t *info_bits, size_t info_len, uint8_t *out_bits)
+CODEC_IRAM size_t flrc_conv_encode_1_2(const uint8_t *info_bits, size_t info_len, uint8_t *out_bits)
 {
     uint8_t state = 0;
     size_t out_n = 0;
@@ -80,82 +111,106 @@ size_t flrc_conv_encode_1_2(const uint8_t *info_bits, size_t info_len, uint8_t *
     return out_n;
 }
 
-uint32_t flrc_viterbi_decode_1_2(const int8_t *soft_bits, size_t n_coded_bits,
-                                 uint8_t *out_info_bits, size_t n_info_bits)
+CODEC_IRAM uint32_t flrc_viterbi_decode_1_2(const int8_t *soft_bits, size_t n_coded_bits,
+                                            uint8_t *out_info_bits, size_t n_info_bits)
 {
-    /* Max steps: FLRC_INFO_BITS (94) -> 94 * 8 bytes = 752 bytes of traceback on stack */
+    /* Fast IRAM 32-butterfly Viterbi decoder:
+     * - uint16_t path metrics (max path <= 94 * 508 = 47,752 < 65,535)
+     * - pointer swap between cur/nxt (zero memcpy)
+     * - split uint32_t surv_lo/surv_hi (native 32-bit RV32 shifts)
+     * - precomputed 32-entry butterfly output table using CONV_G1/G2 bit0 & bit6 symmetry */
     enum { NUM_STATES = 64, MAX_STEPS = 128 };
     if (n_info_bits == 0 || n_info_bits > MAX_STEPS || n_coded_bits < n_info_bits * 2U) {
         return UINT32_MAX;
     }
-
-    uint32_t pm_cur[NUM_STATES];
-    uint32_t pm_nxt[NUM_STATES];
-    uint64_t survivors[MAX_STEPS];
-
-    const uint32_t INF = 0x10000000UL;
-    for (int s = 0; s < NUM_STATES; ++s) {
-        pm_cur[s] = INF;
+    if (!s_codec_tables_ready) {
+        ensure_codec_tables();
     }
-    pm_cur[0] = 0;
+
+    uint16_t pm_buf0[NUM_STATES];
+    uint16_t pm_buf1[NUM_STATES];
+    uint32_t surv_lo[MAX_STEPS];
+    uint32_t surv_hi[MAX_STEPS];
+
+    const uint16_t INF = 0x7FFFU;
+    pm_buf0[0] = 0U;
+    for (int s = 1; s < NUM_STATES; ++s) {
+        pm_buf0[s] = INF;
+    }
+
+    uint16_t *pm_cur = pm_buf0;
+    uint16_t *pm_nxt = pm_buf1;
+    const uint8_t *vit_out0 = s_vit_out0;
 
     for (size_t t = 0; t < n_info_bits; ++t) {
         int s0 = (int)soft_bits[2U * t];     /* positive => bit 1 */
         int s1 = (int)soft_bits[2U * t + 1U];
 
-        /* Branch cost for expected (e0, e1) in {0,1}:
-         * cost = ((e0 ? -s0 : s0) + 127) + ((e1 ? -s1 : s1) + 127) >= 0 */
-        uint32_t cost_pair[4];
-        cost_pair[0] = (uint32_t)((127 + s0) + (127 + s1)); /* expect (0,0) */
-        cost_pair[1] = (uint32_t)((127 + s0) + (127 - s1)); /* expect (0,1) */
-        cost_pair[2] = (uint32_t)((127 - s0) + (127 + s1)); /* expect (1,0) */
-        cost_pair[3] = (uint32_t)((127 - s0) + (127 - s1)); /* expect (1,1) */
+        uint16_t cost_pair[4];
+        cost_pair[0] = (uint16_t)(254 + s0 + s1); /* expect (0,0) */
+        cost_pair[1] = (uint16_t)(254 + s0 - s1); /* expect (0,1) */
+        cost_pair[2] = (uint16_t)(254 - s0 + s1); /* expect (1,0) */
+        cost_pair[3] = (uint16_t)(254 - s0 - s1); /* expect (1,1) */
 
-        uint64_t surv_mask = 0;
+        uint32_t slo = 0U;
+        uint32_t shi = 0U;
 
-        /* Next state ns = (u << 5) | (prev >> 1) =>
-         * predecessors of ns are prev0 = (ns << 1) & 0x3F and prev1 = prev0 | 1,
-         * and input bit u = (ns >> 5) & 1. */
-        for (int ns = 0; ns < NUM_STATES; ++ns) {
-            uint8_t u = (uint8_t)((ns >> 5) & 1);
-            int p0 = (ns << 1) & 0x3E;
-            int p1 = p0 | 1;
+        for (int ns = 0; ns < 32; ++ns) {
+            int p0 = ns << 1;
+            uint16_t mp0 = pm_cur[p0];
+            uint16_t mp1 = pm_cur[p0 + 1];
+            uint8_t o = vit_out0[ns];
+            uint16_t c_eq  = cost_pair[o];
+            uint16_t c_inv = cost_pair[o ^ 3U];
 
-            uint8_t w0 = (uint8_t)((u << 6) | p0);
-            uint8_t w1 = (uint8_t)((u << 6) | p1);
-
-            uint8_t out0 = (uint8_t)((parity7(w0 & CONV_G1) << 1) | parity7(w0 & CONV_G2));
-            uint8_t out1 = (uint8_t)((parity7(w1 & CONV_G1) << 1) | parity7(w1 & CONV_G2));
-
-            uint32_t m0 = pm_cur[p0] + cost_pair[out0];
-            uint32_t m1 = pm_cur[p1] + cost_pair[out1];
-
+            /* Upper half: state ns (u = 0) */
+            uint16_t m0 = (uint16_t)(mp0 + c_eq);
+            uint16_t m1 = (uint16_t)(mp1 + c_inv);
             if (m1 < m0) {
                 pm_nxt[ns] = m1;
-                surv_mask |= (1ULL << ns);
+                slo |= (1UL << ns);
             } else {
                 pm_nxt[ns] = m0;
             }
+
+            /* Lower half: state ns + 32 (u = 1) */
+            uint16_t m2 = (uint16_t)(mp0 + c_inv);
+            uint16_t m3 = (uint16_t)(mp1 + c_eq);
+            if (m3 < m2) {
+                pm_nxt[ns + 32] = m3;
+                shi |= (1UL << ns);
+            } else {
+                pm_nxt[ns + 32] = m2;
+            }
         }
-        survivors[t] = surv_mask;
-        memcpy(pm_cur, pm_nxt, sizeof(pm_cur));
+        surv_lo[t] = slo;
+        surv_hi[t] = shi;
+
+        uint16_t *tmp = pm_cur;
+        pm_cur = pm_nxt;
+        pm_nxt = tmp;
     }
 
     /* Terminated trellis with 6 zero tail bits ends at state 0 */
     int state = 0;
-    uint32_t best_metric = pm_cur[0];
+    uint32_t best_metric = (uint32_t)pm_cur[0];
 
     for (size_t t = n_info_bits; t > 0; --t) {
         size_t idx = t - 1U;
         out_info_bits[idx] = (uint8_t)((state >> 5) & 1);
-        int lsb = (int)((survivors[idx] >> state) & 1ULL);
+        int lsb;
+        if (state < 32) {
+            lsb = (int)((surv_lo[idx] >> state) & 1UL);
+        } else {
+            lsb = (int)((surv_hi[idx] >> (state - 32)) & 1UL);
+        }
         state = ((state << 1) & 0x3E) | lsb;
     }
 
     return best_metric;
 }
 
-void flrc_msk_precode(const uint8_t *data_bits, size_t n, uint8_t *freq_bits, uint8_t alt)
+CODEC_IRAM void flrc_msk_precode(const uint8_t *data_bits, size_t n, uint8_t *freq_bits, uint8_t alt)
 {
     uint8_t prev = 0;
     for (size_t k = 0; k < n; ++k) {
@@ -165,8 +220,8 @@ void flrc_msk_precode(const uint8_t *data_bits, size_t n, uint8_t *freq_bits, ui
     }
 }
 
-void flrc_msk_decode(const uint8_t *freq_bits, size_t n, uint8_t *data_bits,
-                     uint8_t alt, uint8_t inv, uint8_t init_prev)
+CODEC_IRAM void flrc_msk_decode(const uint8_t *freq_bits, size_t n, uint8_t *data_bits,
+                                uint8_t alt, uint8_t inv, uint8_t init_prev)
 {
     uint8_t prev = (uint8_t)(init_prev & 1U);
     for (size_t k = 0; k < n; ++k) {
@@ -177,10 +232,10 @@ void flrc_msk_decode(const uint8_t *freq_bits, size_t n, uint8_t *data_bits,
     }
 }
 
-size_t flrc_build_f1000_air_bits(uint32_t sync_word_on_air, uint16_t crc_seed16,
-                                 const uint8_t payload[FLRC_PAYLOAD_BYTES],
-                                 uint8_t agc_pre_bits, bool crc_first_bit_quirk,
-                                 uint8_t out_freq_bits[FLRC_MAX_AIR_BITS])
+CODEC_IRAM size_t flrc_build_f1000_air_bits(uint32_t sync_word_on_air, uint16_t crc_seed16,
+                                            const uint8_t payload[FLRC_PAYLOAD_BYTES],
+                                            uint8_t agc_pre_bits, bool crc_first_bit_quirk,
+                                            uint8_t out_freq_bits[FLRC_MAX_AIR_BITS])
 {
     if (agc_pre_bits < 8U || agc_pre_bits > FLRC_MAX_AGC_PRE_BITS || (agc_pre_bits % 4U) != 0U) {
         return 0;
@@ -242,10 +297,10 @@ size_t flrc_build_f1000_air_bits(uint32_t sync_word_on_air, uint16_t crc_seed16,
     return pos;
 }
 
-bool flrc_decode_f1000_body(uint32_t sync_word_on_air, uint16_t crc_seed16,
-                            const int8_t coded_soft_bits[FLRC_CODED_BITS],
-                            uint8_t out_payload[FLRC_PAYLOAD_BYTES],
-                            uint32_t *out_metric)
+CODEC_IRAM bool flrc_decode_f1000_body(uint32_t sync_word_on_air, uint16_t crc_seed16,
+                                       const int8_t coded_soft_bits[FLRC_CODED_BITS],
+                                       uint8_t out_payload[FLRC_PAYLOAD_BYTES],
+                                       uint32_t *out_metric)
 {
     uint8_t info_bits[FLRC_INFO_BITS];
     uint32_t metric = flrc_viterbi_decode_1_2(coded_soft_bits, FLRC_CODED_BITS,

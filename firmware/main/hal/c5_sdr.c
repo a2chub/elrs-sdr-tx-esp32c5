@@ -51,7 +51,8 @@ SOC_RESERVE_MEMORY_REGION(0x40820000, 0x40840000, c5_rf_dump);
 
 #define DAC_SCALE_REG       0x600a0c04UL
 #define DAC_SCALE_M         0x00FFFF00UL
-#define DAC_SCALE_DEFAULT   15U /* Avoids clipping vs tone-stop full scale */
+#define DAC_SCALE_DEFAULT   15U /* Verified on-air ELRS 4.1 F1000 lock against SX1280 */
+#define TXDC_REG            0x600a0c08UL
 
 /* SRAM Block 1 ownership value in HP_SYSTEM_SRAM_USAGE_CONF_REG */
 #define C5_DUMP_USAGE_VAL   ((BIT(1) << HP_SYSTEM_SRAM_USAGE_S) | HP_SYSTEM_MAC_DUMP_ALLOC)
@@ -65,8 +66,15 @@ extern void phy_pbus_workmode(void);
 extern void phy_pbus_xpd_rx_on(unsigned int en);
 extern void phy_pbus_xpd_tx_off(void);
 extern void phy_set_rxclk_en(unsigned int en);
+extern void phy_txcal_work_mode(void);
+extern void phy_txcal_debuge_mode_new(void);
+extern int  phy_set_chan_interp(const unsigned char *table, unsigned int chan_mhz);
+extern void phy_start_tx_tone_step(unsigned int en, int freq, int att, int a3, int a4, int a5);
 extern unsigned char phy_param[];
 #define PHY_PARAM_XTAL_IDX  49U
+#define PHY_PARAM_TXATT_OFF 0x100U
+
+static bool s_tx_cal_done = false;
 
 /* 2.4 GHz ISM band hard limits */
 #define ISM_MIN_MHZ         2400U
@@ -134,6 +142,17 @@ const c5_sdr_state_t *c5_sdr_get_state(void)
     return &s_state;
 }
 
+void c5_sdr_read_diag_regs(c5_sdr_diag_regs_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    out->phy_xtal_param = (uint32_t)phy_param[PHY_PARAM_XTAL_IDX];
+    out->txdc_reg       = mmio_read(TXDC_REG);
+    out->dac_scale_reg  = mmio_read(DAC_SCALE_REG);
+    out->dac_trig_reg   = mmio_read(DAC_TRIG_REG);
+}
+
 int c5_sdr_init(void)
 {
     if (s_state.initialized) {
@@ -168,11 +187,19 @@ int c5_sdr_init(void)
         return -EIO;
     }
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    /* Wake Wi-Fi RF baseband & RX clock (matches zsdr radio_up + rx_front_end) */
+    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
+    ESP_ERROR_CHECK(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE));
 
-    /* Ensure RF dump engine is disarmed and RX is tuned to 2440 MHz */
+    /* Ensure RF dump engine is disarmed and RX front-end is active at 2440 MHz */
     mmio_write(DAC_TRIG_REG, 0);
     mmio_write(DUMP_CTRL_REG, 0);
-    phy_set_chanfreq(2440U, 1U);
+    phy_set_chanfreq(2440U, 0U);
+    phy_stop_tx_tone(1U);
+    phy_pbus_workmode();
+    phy_pbus_xpd_tx_off();
+    phy_pbus_xpd_rx_on(1U);
+    phy_set_rxclk_en(1U);
 
     s_state.initialized = true;
     s_state.tx_chain_on = false;
@@ -208,6 +235,43 @@ int c5_sdr_tx_chain_on(uint32_t lo_mhz, int32_t offset_khz, uint8_t power_step)
     s_state.tx_chain_on = true;
     s_state.current_lo_mhz = lo_mhz;
     s_state.current_fofs_khz = offset_khz;
+    s_state.tx_power_step = power_step;
+    s_tx_cal_done = true;
+    return 0;
+}
+
+int c5_sdr_rx_to_tx_fast(uint32_t lo_mhz, int32_t offset_khz, uint8_t power_step)
+{
+    if (!s_state.initialized) {
+        return -ENODEV;
+    }
+    if (power_step > ELRS_TX_POWER_MAX) {
+        return -EPERM;
+    }
+    if (!lo_in_ism_band(lo_mhz, offset_khz)) {
+        return -ERANGE;
+    }
+    if (!s_tx_cal_done) {
+        return c5_sdr_tx_chain_on(lo_mhz, offset_khz, power_step);
+    }
+
+    uint32_t chan_mhz = (lo_mhz < ISM_MIN_MHZ) ? ISM_MIN_MHZ : lo_mhz;
+    int backoff = (int)((TX_POWER_STEPS - power_step) * TX_BACKOFF_STEP);
+
+    if (lo_mhz != s_state.current_lo_mhz || offset_khz != s_state.current_fofs_khz) {
+        phy_set_rf_freq_offset(phy_param[PHY_PARAM_XTAL_IDX], lo_mhz, offset_khz);
+        s_state.current_lo_mhz = lo_mhz;
+        s_state.current_fofs_khz = offset_khz;
+    }
+
+    /* Fast half-duplex RX -> TX return (mirrors wifiscwout TX path without rftest_set_chan/printf) */
+    phy_txcal_debuge_mode_new();
+    int8_t att_s = (int8_t)(phy_set_chan_interp(&phy_param[PHY_PARAM_TXATT_OFF], chan_mhz) + backoff + 32);
+    int att = (att_s < 0) ? 0 : (int)(uint8_t)att_s;
+    phy_start_tx_tone_step(1U, 0, att, 0, 0, 0);
+    phy_stop_tx_tone(1U);
+
+    s_state.tx_chain_on = true;
     s_state.tx_power_step = power_step;
     return 0;
 }
@@ -332,12 +396,43 @@ int c5_sdr_rx_tune(uint32_t lo_mhz, int32_t offset_khz)
         c5_sdr_tx_chain_off();
     }
     uint32_t chan_mhz = (lo_mhz < ISM_MIN_MHZ) ? ISM_MIN_MHZ : lo_mhz;
-    phy_set_chanfreq(chan_mhz, 1U);
+    phy_set_chanfreq(chan_mhz, 0U);
     if (offset_khz != 0 || lo_mhz < ISM_MIN_MHZ) {
         phy_set_rf_freq_offset(phy_param[PHY_PARAM_XTAL_IDX], lo_mhz, offset_khz);
     }
+    phy_stop_tx_tone(1U);
+    phy_pbus_workmode();
+    phy_pbus_xpd_tx_off();
+    phy_pbus_xpd_rx_on(1U);
+    phy_set_rxclk_en(1U);
     s_state.current_lo_mhz = lo_mhz;
     s_state.current_fofs_khz = offset_khz;
+    return 0;
+}
+
+int c5_sdr_tx_to_rx_fast(uint32_t lo_mhz, int32_t offset_khz)
+{
+    if (!s_state.initialized) {
+        return -ENODEV;
+    }
+    if (!lo_in_ism_band(lo_mhz, offset_khz)) {
+        return -ERANGE;
+    }
+    /* Fast half-duplex TX -> RX switch (~430 us total vs ~930 us for full rx_tune):
+     * exits TX calibration debug mode so ADC wakes immediately, then tunes via fast PLL offset. */
+    phy_start_tx_tone_step(0, 0, 0, 0, 0, 0);
+    phy_txcal_work_mode();
+    phy_pbus_xpd_tx_off();
+    phy_pbus_workmode();
+    phy_pbus_xpd_rx_on(1U);
+    phy_set_rxclk_en(1U);
+    s_state.tx_chain_on = false;
+
+    if (lo_mhz != s_state.current_lo_mhz || offset_khz != s_state.current_fofs_khz) {
+        phy_set_rf_freq_offset(phy_param[PHY_PARAM_XTAL_IDX], lo_mhz, offset_khz);
+        s_state.current_lo_mhz = lo_mhz;
+        s_state.current_fofs_khz = offset_khz;
+    }
     return 0;
 }
 

@@ -38,6 +38,7 @@ CMD_ARM = 16
 FRAME_IMU = 0x13
 FRAME_LINK_STATS = 0x14
 FRAME_BATTERY = 0x08
+FRAME_ATTITUDE = 0x1E
 FRAME_FLIGHT_MODE = 0x21
 FRAME_IMU_TIME = 0x77
 
@@ -105,6 +106,25 @@ def parse_imu_0x13(frame: bytes, gyro_fs_dps: float = 2000.0, accel_fs_g: float 
     return ImuSample(seq, gyro_dps, accel_g)
 
 
+def parse_attitude_0x1e(frame: bytes) -> tuple[float, float, float] | None:
+    if len(frame) != 10 or frame[1] != 8 or frame[2] != FRAME_ATTITUDE:
+        return None
+    if crc8_dvb_s2(frame[2:-1]) != frame[-1]:
+        return None
+    pitch_e4, roll_e4, yaw_e4 = struct.unpack_from(">hhh", frame, 3)
+    k = 180.0 / (math.pi * 10000.0)
+    return (pitch_e4 * k, roll_e4 * k, yaw_e4 * k)
+
+
+def parse_battery_0x08(frame: bytes) -> tuple[float, float] | None:
+    if len(frame) < 12 or frame[2] != FRAME_BATTERY:
+        return None
+    if crc8_dvb_s2(frame[2:-1]) != frame[-1]:
+        return None
+    v_dv, i_da = struct.unpack_from(">HH", frame, 3)
+    return (v_dv * 0.1, i_da * 0.1)
+
+
 def open_serial(port: str, timeout: float = 0.2) -> serial.Serial:
     """Open ESP32-C5 USB-Serial/JTAG without triggering DTR/RTS auto-reset (HUPCL cleared)."""
     fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -153,6 +173,7 @@ def run_fx_session(port: str, duration_s: float, roll: int, pitch: int, yaw: int
     status_cnt = 0
     tlm_cnt = 0
     imu_cnt = 0
+    att_cnt = 0
     t_start = time.monotonic()
 
     with open_serial(port, timeout=0.005) as ser:
@@ -203,12 +224,25 @@ def run_fx_session(port: str, duration_s: float, roll: int, pitch: int, yaw: int
                                 imu = parse_imu_0x13(crsf)
                                 if imu is not None:
                                     imu_cnt += 1
-                                    if imu_cnt % 20 == 1:
+                                    if imu_cnt % 10 == 1:
                                         print(
                                             f"[IMU 0x13] seq={imu.seq} rx_us={rx_us} "
                                             f"gyro=({imu.gyro_dps[0]:+.1f},{imu.gyro_dps[1]:+.1f},{imu.gyro_dps[2]:+.1f})dps "
                                             f"acc=({imu.accel_g[0]:+.2f},{imu.accel_g[1]:+.2f},{imu.accel_g[2]:+.2f})g"
                                         )
+                                else:
+                                    att = parse_attitude_0x1e(crsf)
+                                    if att is not None:
+                                        att_cnt += 1
+                                        if att_cnt % 5 == 1:
+                                            print(
+                                                f"[ATT 0x1E] rx_us={rx_us} "
+                                                f"pitch={att[0]:+.1f}deg roll={att[1]:+.1f}deg yaw={att[2]:+.1f}deg"
+                                            )
+                                    else:
+                                        batt = parse_battery_0x08(crsf)
+                                        if batt is not None and tlm_cnt <= 20:
+                                            print(f"[BATT 0x08] {batt[0]:.1f}V {batt[1]:.1f}A")
                         else:
                             del buf[0]
 
@@ -225,7 +259,10 @@ def run_fx_session(port: str, duration_s: float, roll: int, pitch: int, yaw: int
             if session != 0:
                 ser.write(build_cmd(CMD_STOP, session, seq, 0))
                 ser.flush()
-            print(f"[FX] DONE status={status_cnt} tlm={tlm_cnt} imu={imu_cnt}")
+                time.sleep(0.05)
+            ser.write(b"USBMODE CLI\n")
+            ser.flush()
+            print(f"[FX] DONE status={status_cnt} tlm={tlm_cnt} imu={imu_cnt} att={att_cnt}")
 
 
 def main() -> int:

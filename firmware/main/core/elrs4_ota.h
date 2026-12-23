@@ -130,6 +130,12 @@ void elrs4_build_rc_packet(const elrs4_tx_state_t *st, const uint16_t ch_crsf[12
 /* Validate and process a received 8-byte OTA4 downlink telemetry packet.
  * If a complete CRSF frame (such as 0x13 IMU) is reassembled, copies it to out_crsf
  * and sets *out_crsf_len > 0. Returns true if the OTA4 packet CRC14 was valid. */
+bool elrs4_process_dl_packet_nonce(elrs4_tx_state_t *st,
+                                   const uint8_t pkt[ELRS4_OTA4_PACKET_SIZE],
+                                   uint8_t rx_nonce,
+                                   uint8_t out_crsf[ELRS4_CRSF_MAX_FRAME],
+                                   uint8_t *out_crsf_len);
+
 bool elrs4_process_dl_packet(elrs4_tx_state_t *st,
                              const uint8_t pkt[ELRS4_OTA4_PACKET_SIZE],
                              uint8_t out_crsf[ELRS4_CRSF_MAX_FRAME],

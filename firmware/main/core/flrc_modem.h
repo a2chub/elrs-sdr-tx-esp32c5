@@ -20,7 +20,9 @@ typedef struct {
     int32_t if_hz;          /* Complex digital IF offset in Hz (e.g., +1400000 Hz) */
     uint16_t dac_peak;      /* DAC amplitude peak 1..511 (default ~320) */
     uint8_t bt_mode;        /* 0 = off (rectangular MSK), 1 = BT 1.0 Gaussian */
+    uint8_t iq_inv;         /* 0 = I + jQ (USB), 1 = I - jQ (LSB conjugate) */
     uint32_t iq_lut[256];   /* Pre-packed 10-bit (I | (Q<<10)) 1 KiB cache-resident LUT */
+    uint32_t dphi_lut[128]; /* Precomputed 7-tap Gaussian 5 MS/s phase step LUT (512 B) */
 } flrc_tx_modem_t;
 
 /* Intermediate 5 MS/s phase-step plan (can be computed while DAC replays previous burst) */
@@ -58,8 +60,9 @@ static inline void flrc_unpack_iq10(uint32_t word, int16_t *i_out, int16_t *q_ou
     *q_out = q_raw;
 }
 
-/* Initialize TX modem and precompute packed 1024-entry constant-envelope LUT. */
+/* Initialize TX modem and precompute packed 256-entry constant-envelope LUT. */
 void flrc_tx_modem_init(flrc_tx_modem_t *m, int32_t if_hz, uint16_t dac_peak, uint8_t bt_mode);
+void flrc_tx_modem_set_iq_inv(flrc_tx_modem_t *m, uint8_t iq_inv);
 
 /* Split pipeline API for 1000 Hz F1000 real-time operation:
  * Stage 1 (CPU-parallel during previous DAC replay): compute 5 MS/s Gaussian phase increments.
@@ -79,15 +82,41 @@ size_t flrc_tx_render_40msps(const flrc_tx_modem_t *m,
                              const uint8_t *freq_bits, size_t n_bits,
                              uint32_t *out_iq_words, size_t max_samples);
 
-/* Demodulate an FLRC F1000 packet from 4 MS/s raw packed I/Q words.
- * if_hz: expected carrier center offset in captured baseband (Hz).
- * sync_word_on_air: 32-bit sync word (after SX1280 errata).
- * crc_seed16: 16-bit ELRS CRC initializer.
- * sync_tol: tolerated bit errors across the 53-bit (21b preamble + 32b sync) marker. */
+/* Demodulate an FLRC F1000 packet from 4 MS/s raw packed I/Q words (one-shot). */
 bool flrc_rx_demod_4msps(const uint32_t *iq_words, size_t n_samples,
                          int32_t if_hz, uint32_t sync_word_on_air,
                          uint16_t crc_seed16, uint8_t sync_tol,
                          flrc_rx_result_t *res);
+
+/* Incremental / time-sliced 4 MS/s RX demodulator for zero-overrun half-duplex scheduling.
+ * Call flrc_rx_demod_begin(), then repeatedly call flrc_rx_demod_step() with a small work
+ * budget until it returns 1 (packet found) or -1 (finished, no packet). Returns 0 if more work. */
+typedef struct {
+    const uint32_t *iq_words;
+    size_t   n_samples;
+    uint32_t sync_word_on_air;
+    uint16_t crc_seed16;
+    uint8_t  sync_tol;
+    uint8_t  stage;       /* 0 = idle, 1 = Pass 1 (mix+LPF+sign), 2 = Pass 2 (sync+Viterbi) */
+    size_t   cur_n;
+    uint32_t mix_phase;
+    int32_t  dphi_mix;
+    int32_t  b0_i, b1_i, b2_i, b3_i, b4_i;
+    int32_t  b0_q, b1_q, b2_q, b3_q, b4_q;
+    int32_t  prev_i, prev_q;
+    uint32_t pwr_acc;
+    size_t   pwr_cnt;
+    size_t   scan_s;
+    size_t   max_start;
+    uint32_t pat_u32[2];
+    int      off[FLRC_SYNC_BITS];
+    int16_t  rssi_dbfs_x10;
+} flrc_rx_ctx_t;
+
+bool flrc_rx_demod_begin(flrc_rx_ctx_t *ctx, const uint32_t *iq_words, size_t n_samples,
+                         int32_t if_hz, uint32_t sync_word_on_air,
+                         uint16_t crc_seed16, uint8_t sync_tol);
+int  flrc_rx_demod_step(flrc_rx_ctx_t *ctx, size_t budget_units, flrc_rx_result_t *res);
 
 #ifdef __cplusplus
 }

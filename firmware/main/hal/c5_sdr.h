@@ -64,11 +64,27 @@ int c5_sdr_tx_replay_wait(uint32_t *elapsed_us_out);
 /* Tune RX LO to lo_mhz + offset_khz (2400..2483 MHz) and enter RX mode. */
 int c5_sdr_rx_tune(uint32_t lo_mhz, int32_t offset_khz);
 
+/* Fast TX -> RX half-duplex switch via PBUS + fast PLL offset (skips full chan teardown). */
+int c5_sdr_tx_to_rx_fast(uint32_t lo_mhz, int32_t offset_khz);
+
+/* Fast RX -> TX half-duplex switch (skips PLL retune when LO matches current RX LO!). */
+int c5_sdr_rx_to_tx_fast(uint32_t lo_mhz, int32_t offset_khz, uint8_t power_step);
+
 /* Capture `count` raw I/Q words into c5_sdr_iq_buffer() at specified rate (e.g., 4 MS/s). */
 int c5_sdr_rx_capture(c5_sdr_rx_rate_e rate, size_t count, uint32_t *elapsed_us_out);
 
 /* Inspect current HAL state */
 const c5_sdr_state_t *c5_sdr_get_state(void);
+
+/* Read diagnostic PHY/frontend registers (for bench verification of XTAL/IQ-swap/DAC scale) */
+typedef struct {
+    uint32_t phy_xtal_param;
+    uint32_t txdc_reg;
+    uint32_t dac_scale_reg;
+    uint32_t dac_trig_reg;
+} c5_sdr_diag_regs_t;
+
+void c5_sdr_read_diag_regs(c5_sdr_diag_regs_t *out);
 
 #ifdef __cplusplus
 }
