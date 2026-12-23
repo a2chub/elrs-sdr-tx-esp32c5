@@ -1,0 +1,28 @@
+# Build artifacts
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+tests/host/build/
+
+# Python / uv
+.venv/
+.venv-idf/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+
+# Logs & captures
+logs/
+*.jsonl
+*.iq
+*.npy
+*.bin
+*.elf
+*.map
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

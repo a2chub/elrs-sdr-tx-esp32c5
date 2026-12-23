@@ -1,0 +1,8 @@
+[project]
+name = "elrs-sdr-tools"
+version = "0.1.0"
+description = "Host CLI, bench tool, and fpvbot-txbridge / CRSF IMU monitor for ESP32-C5 ExpressLRS 4.x F1000 SDR TX"
+requires-python = ">=3.11"
+dependencies = [
+    "pyserial>=3.5",
+]
