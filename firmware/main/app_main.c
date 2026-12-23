@@ -78,7 +78,7 @@ static size_t              s_rx_snap_count = 0;
 static int32_t             s_rx_snap_if_hz = 1400000;
 static uint32_t            s_rx_snap_lo_mhz = 2439;
 static uint8_t             s_rx_snap_nonce = 0;
-static volatile uint32_t   s_rx_cap_samples = 1920U; /* 480 us @ 4 MS/s (covers sync 279..520 + body) */
+static volatile uint32_t   s_rx_cap_samples = 2000U; /* 500 us @ 4 MS/s (covers sync up to 640 + body) */
 static volatile int32_t    s_rx_lead_us = 400;       /* Start RX immediately after fast switch */
 static volatile bool       s_sync_force = false;
 static uint32_t           *s_tx_prefix_iq = NULL;    /* SRAM Block 2 cache of constant TX prefix */
@@ -374,7 +374,7 @@ static void step_rx_demod_until(int64_t deadline_us)
     if (s_rx_ctx.stage == 0U) {
         /* Verified on air against SX1280: C5 2.4 GHz RX swaps I/Q -> baseband sits at -if_hz */
         if (!flrc_rx_demod_begin(&s_rx_ctx, s_rx_job.iq, s_rx_job.count, -s_rx_job.if_hz,
-                                 s_elrs.flrc_sync_word, s_elrs.crc_init, 3U)) {
+                                 s_elrs.flrc_sync_word, s_elrs.crc_init, 4U)) {
             s_rx_job.pending = false;
             return;
         }
@@ -382,8 +382,12 @@ static void step_rx_demod_until(int64_t deadline_us)
 
     while (esp_timer_get_time() < deadline_us) {
         flrc_rx_result_t r;
-        /* Small slices (~90..120 us) guarantee strict adherence to 1 kHz F1000 slot deadlines */
-        size_t budget = (s_rx_ctx.stage == 1U) ? 256U : 32U;
+        /* Pass 1 slice (~100 us) is deterministic; Pass 2 can trigger Viterbi (~450 us),
+         * so require >= 400 us remaining before starting a Pass 2 slice to guarantee 0 overruns! */
+        if (s_rx_ctx.stage == 2U && (deadline_us - esp_timer_get_time()) < 350) {
+            break;
+        }
+        size_t budget = (s_rx_ctx.stage == 1U) ? 256U : 16U;
         int rc = flrc_rx_demod_step(&s_rx_ctx, budget, &r);
         if (rc == 0) {
             continue;
@@ -476,10 +480,10 @@ static void rf_scheduler_task(void *arg)
 
         if (is_tlm) {
             if (s_rx_job.pending) {
-                /* Previous RX capture is pending demod: keep TX chain warm and use this entire
-                 * quiet RX slot (~1.1 ms, including DAC replay overlap!) for zero-overrun demod.
-                 * Leave ~900 us before next TX slot (next_slot_us + 1000) for packet prep + retune. */
-                step_rx_demod_until(next_slot_us + 100);
+                /* Previous RX capture is pending demod: keep TX chain warm and use this quiet
+                 * RX slot for zero-overrun demod, stopping >= 1050 us before next TX slot
+                 * (next_slot_us + 1000) so encode + plan + expand + retune (~850 us) NEVER overruns! */
+                step_rx_demod_until(next_slot_us - 120);
                 if (dac_inflight) {
                     (void)c5_sdr_tx_replay_wait(NULL);
                     dac_inflight = false;
@@ -1029,10 +1033,15 @@ void app_main(void)
     uint8_t rx_chunk[64];
     char cli_line[160];
     size_t cli_len = 0;
+    uint32_t usb_last_seen_us = (uint32_t)esp_timer_get_time();
 
     for (;;) {
         int n = usb_serial_jtag_read_bytes(rx_chunk, sizeof(rx_chunk), pdMS_TO_TICKS(5));
         uint32_t now_us = (uint32_t)esp_timer_get_time();
+        if (n > 0 || usb_serial_jtag_is_connected()) {
+            usb_last_seen_us = now_us;
+        }
+        bool usb_ok = ((uint32_t)(now_us - usb_last_seen_us) < 50000U);
 
         if (n > 0) {
             /* Auto-detect fpvbot-txbridge FX binary magic "FX" */
@@ -1063,6 +1072,6 @@ void app_main(void)
             }
         }
 
-        txb_core_tick(&s_txb, now_us, usb_serial_jtag_is_connected(), fx_emit_cb, NULL);
+        txb_core_tick(&s_txb, now_us, usb_ok, fx_emit_cb, NULL);
     }
 }

@@ -247,12 +247,17 @@ def run_fx_session(port: str, duration_s: float, roll: int, pitch: int, yaw: int
                             del buf[0]
 
                 if session != 0 and now >= next_tx:
-                    ser.write(build_ctrl(session, seq, roll, pitch, yaw, thr, beat))
-                    seq = (seq + 1) & 0xFFFF
+                    # Wait for first heartbeat from MCU before sending START_REQUEST
                     if not started:
-                        ser.write(build_cmd(CMD_START_REQUEST, session, seq, beat))
+                        ser.write(build_ctrl(session, seq, 0, 0, 0, -512, beat))
                         seq = (seq + 1) & 0xFFFF
-                        started = True
+                        if beat != 0:
+                            ser.write(build_cmd(CMD_START_REQUEST, session, seq, beat))
+                            seq = (seq + 1) & 0xFFFF
+                            started = True
+                    else:
+                        ser.write(build_ctrl(session, seq, roll, pitch, yaw, thr, beat))
+                        seq = (seq + 1) & 0xFFFF
                     ser.flush()
                     next_tx = now + 0.010  # 100 Hz control feed
         finally:

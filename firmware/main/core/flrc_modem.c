@@ -439,10 +439,9 @@ MODEM_IRAM static bool try_decode_at_q16(const int16_t *fi, const int16_t *fq, s
     if (scale < 16) scale = 16;
     int32_t inv_scale_q12 = (96 << 12) / scale;
 
-    /* Known last bit of sync word seeds differential MSK decoder for coded body */
-    uint8_t prev = (uint8_t)(sync_word_on_air & 1UL);
-
-    int8_t coded_soft[FLRC_CODED_BITS];
+    /* Feed signed soft FM discriminator samples directly into 128-state Joint MSK+Viterbi MLSD
+     * (zero differential error propagation -> recovers single/multi-bit flips cleanly!) */
+    int8_t freq_soft[FLRC_CODED_BITS];
     uint32_t p_q16 = start_q16 + (uint32_t)MARKER_BITS * RX_SPS_Q16;
     for (size_t k = 0; k < FLRC_CODED_BITS; ++k) {
         size_t i0 = (size_t)(p_q16 >> 16);
@@ -453,18 +452,14 @@ MODEM_IRAM static bool try_decode_at_q16(const int16_t *fi, const int16_t *fq, s
         p_q16 += RX_SPS_Q16;
 
         if (inv) v = -v;
-        uint8_t f_hard = (v >= 0) ? 1U : 0U;
-        uint8_t d_hard = (uint8_t)(prev ^ f_hard ^ (uint8_t)((MARKER_BITS + k + alt) & 1U));
-
-        int32_t mag = ((v < 0 ? -v : v) * inv_scale_q12) >> 12;
-        if (mag > 127) mag = 127;
-        if (mag < 1) mag = 1;
-        coded_soft[k] = d_hard ? (int8_t)mag : (int8_t)(-mag);
-        prev = d_hard;
+        int32_t sv = (v * inv_scale_q12) >> 12;
+        if (sv > 127) sv = 127;
+        if (sv < -127) sv = -127;
+        freq_soft[k] = (int8_t)sv;
     }
 
     uint32_t metric = 0;
-    if (!flrc_decode_f1000_body(sync_word_on_air, crc_seed16, coded_soft, out_payload, &metric)) {
+    if (!flrc_decode_f1000_msk_soft(sync_word_on_air, crc_seed16, alt, freq_soft, out_payload, &metric)) {
         return false;
     }
 
@@ -602,7 +597,7 @@ MODEM_IRAM int flrc_rx_demod_step(flrc_rx_ctx_t *ctx, size_t budget_units, flrc_
         return 0;
     }
 
-    /* Pass 2: 3-sample stride (~0.5 symbol) 32-bit SyncWord scan + on-demand atan2/Viterbi */
+    /* Pass 2: 2-sample stride 32-bit SyncWord scan + on-demand atan2/Viterbi */
     enum { MARKER_BITS = FLRC_SYNC_BITS };
     const int err_thresh = (int)ctx->sync_tol + 2;
     const int inv_thresh = 32 - err_thresh;
@@ -611,7 +606,7 @@ MODEM_IRAM int flrc_rx_demod_step(flrc_rx_ctx_t *ctx, size_t budget_units, flrc_
     const uint32_t pat1 = ctx->pat_u32[1];
 
     size_t steps = 0;
-    for (size_t s = ctx->scan_s; s < ctx->max_start; s += 3U) {
+    for (size_t s = ctx->scan_s; s < ctx->max_start; s += 2U) {
         if (steps >= budget_units) {
             ctx->scan_s = s;
             return 0;
@@ -679,6 +674,9 @@ MODEM_IRAM int flrc_rx_demod_step(flrc_rx_ctx_t *ctx, size_t budget_units, flrc_
                         return 1;
                     }
                 }
+                /* Yield back to caller after running sync-refinement/Viterbi so slot deadline is never exceeded */
+                ctx->scan_s = s + 2U;
+                return 0;
             }
         }
     }

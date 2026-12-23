@@ -26,9 +26,11 @@ static inline uint8_t parity7(uint8_t v)
     return (uint8_t)(v & 1U);
 }
 
-/* Precomputed 256-entry byte-wise CRC-24 table and 32-entry Viterbi butterfly output table */
+/* Precomputed CRC-24, 64-state Viterbi, and 128-state Joint MSK+Viterbi MLSD tables */
 static uint32_t s_crc24_tab[256];
 static uint8_t  s_vit_out0[32];
+static uint8_t  s_mlsd_pconv[128];
+static uint8_t  s_mlsd_c0[128]; /* 2-bit expected (f0, f1) for prev_d=0, alt=0 */
 static bool     s_codec_tables_ready = false;
 
 static void ensure_codec_tables(void)
@@ -50,6 +52,27 @@ static void ensure_codec_tables(void)
     for (int ns = 0; ns < 32; ++ns) {
         uint8_t w0 = (uint8_t)((ns << 1) & 0x3E); /* u = 0, p0 = (ns << 1) & 0x3E */
         s_vit_out0[ns] = (uint8_t)((parity7(w0 & CONV_G1) << 1) | parity7(w0 & CONV_G2));
+    }
+    for (int ns = 0; ns < 64; ++ns) {
+        uint8_t u = (uint8_t)((ns >> 5) & 1U);
+        int p0 = (ns << 1) & 0x3E;
+        int p1 = p0 | 1;
+        uint8_t w0 = (uint8_t)((u << 6) | p0);
+        uint8_t d0_0 = parity7(w0 & CONV_G1);
+        uint8_t d1_0 = parity7(w0 & CONV_G2);
+        /* Because CONV_G2 bit 0 == 1, p1 produces (d0_0^1, d1_0^1); thus pconv is unique for each nd! */
+        int p_for_nd[2];
+        uint8_t d0_for_nd[2];
+        p_for_nd[d1_0]       = p0; d0_for_nd[d1_0]       = d0_0;
+        p_for_nd[d1_0 ^ 1U]  = p1; d0_for_nd[d1_0 ^ 1U]  = (uint8_t)(d0_0 ^ 1U);
+        for (int nd = 0; nd < 2; ++nd) {
+            int nS = (ns << 1) | nd;
+            uint8_t d0 = d0_for_nd[nd];
+            uint8_t f0 = d0;                          /* prev_d=0, alt=0 */
+            uint8_t f1 = (uint8_t)(nd ^ d0 ^ 1U);     /* odd idx, alt=0 */
+            s_mlsd_pconv[nS] = (uint8_t)p_for_nd[nd];
+            s_mlsd_c0[nS]    = (uint8_t)((f0 << 1) | f1);
+        }
     }
     s_codec_tables_ready = true;
 }
@@ -310,6 +333,112 @@ CODEC_IRAM bool flrc_decode_f1000_body(uint32_t sync_word_on_air, uint16_t crc_s
     }
     if (metric == UINT32_MAX) {
         return false;
+    }
+
+    uint8_t payload[FLRC_PAYLOAD_BYTES];
+    size_t pos = 0;
+    for (size_t i = 0; i < FLRC_PAYLOAD_BYTES; ++i) {
+        uint8_t byte = 0;
+        for (int b = 0; b < 8; ++b) {
+            byte = (uint8_t)((byte << 1) | (info_bits[pos++] & 1U));
+        }
+        payload[i] = byte;
+    }
+
+    uint32_t rx_crc = 0;
+    for (int b = 0; b < 24; ++b) {
+        rx_crc = (rx_crc << 1) | (info_bits[pos++] & 1U);
+    }
+
+    uint8_t sync_bytes[4] = {
+        (uint8_t)(sync_word_on_air >> 24),
+        (uint8_t)(sync_word_on_air >> 16),
+        (uint8_t)(sync_word_on_air >> 8),
+        (uint8_t)(sync_word_on_air),
+    };
+    uint32_t calc_crc = flrc_crc24(sync_bytes, payload, FLRC_PAYLOAD_BYTES, crc_seed16);
+    if (rx_crc != calc_crc) {
+        return false;
+    }
+    memcpy(out_payload, payload, FLRC_PAYLOAD_BYTES);
+    return true;
+}
+
+CODEC_IRAM bool flrc_decode_f1000_msk_soft(uint32_t sync_word_on_air, uint16_t crc_seed16,
+                                           uint8_t alt,
+                                           const int8_t freq_soft_bits[FLRC_CODED_BITS],
+                                           uint8_t out_payload[FLRC_PAYLOAD_BYTES],
+                                           uint32_t *out_metric)
+{
+    if (!s_codec_tables_ready) {
+        ensure_codec_tables();
+    }
+
+    uint16_t pm_buf0[128];
+    uint16_t pm_buf1[128];
+    uint32_t surv[FLRC_INFO_BITS][4];
+
+    const uint16_t INF = 0x7FFFU;
+    for (int i = 0; i < 128; ++i) {
+        pm_buf0[i] = INF;
+    }
+    pm_buf0[sync_word_on_air & 1UL] = 0U; /* conv_state = 0, prev_d = LSB of SyncWord */
+
+    uint16_t *cur = pm_buf0;
+    uint16_t *nxt = pm_buf1;
+    const uint8_t *pconv_tab = s_mlsd_pconv;
+    const uint8_t *c0_tab    = s_mlsd_c0;
+    const bool flip_alt = (alt & 1U) != 0U;
+
+    for (size_t t = 0; t < FLRC_INFO_BITS; ++t) {
+        int f0s = (int)freq_soft_bits[2U * t];
+        int f1s = (int)freq_soft_bits[2U * t + 1U];
+        if (flip_alt) {
+            f0s = -f0s;
+            f1s = -f1s;
+        }
+        uint16_t cost[4];
+        cost[0] = (uint16_t)(254 + f0s + f1s);
+        cost[1] = (uint16_t)(254 + f0s - f1s);
+        cost[2] = (uint16_t)(254 - f0s + f1s);
+        cost[3] = (uint16_t)(254 - f0s - f1s);
+
+        for (int grp = 0; grp < 4; ++grp) {
+            uint32_t smask = 0U;
+            int base = grp << 5;
+            for (int bit = 0; bit < 32; ++bit) {
+                int nS = base + bit;
+                int pbase = (int)pconv_tab[nS] << 1;
+                uint8_t c0 = c0_tab[nS];
+                uint16_t m0 = (uint16_t)(cur[pbase]     + cost[c0]);
+                uint16_t m1 = (uint16_t)(cur[pbase + 1] + cost[c0 ^ 2U]);
+                if (m1 < m0) {
+                    nxt[nS] = m1;
+                    smask |= (1UL << bit);
+                } else {
+                    nxt[nS] = m0;
+                }
+            }
+            surv[t][grp] = smask;
+        }
+
+        uint16_t *tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+    }
+
+    /* Terminated trellis ends at conv_state = 0 (state 0 or 1 depending on last coded bit d1) */
+    int S = (cur[1] < cur[0]) ? 1 : 0;
+    if (out_metric != NULL) {
+        *out_metric = (uint32_t)cur[S];
+    }
+
+    uint8_t info_bits[FLRC_INFO_BITS];
+    for (size_t t = FLRC_INFO_BITS; t > 0; --t) {
+        size_t idx = t - 1U;
+        info_bits[idx] = (uint8_t)(((S >> 1) >> 5) & 1);
+        int prev_d = (int)((surv[idx][S >> 5] >> (S & 31)) & 1UL);
+        S = ((int)pconv_tab[S] << 1) | prev_d;
     }
 
     uint8_t payload[FLRC_PAYLOAD_BYTES];

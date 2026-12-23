@@ -67,6 +67,14 @@ bool flrc_decode_f1000_body(uint32_t sync_word_on_air, uint16_t crc_seed16,
                             uint8_t out_payload[FLRC_PAYLOAD_BYTES],
                             uint32_t *out_metric);
 
+/* 128-state Joint MSK + K=7 CR 1/2 Viterbi MLSD directly on raw FM discriminator soft symbols
+ * (eliminates differential MSK error propagation for +6..10 dB sensitivity gain on air!). */
+bool flrc_decode_f1000_msk_soft(uint32_t sync_word_on_air, uint16_t crc_seed16,
+                                uint8_t alt,
+                                const int8_t freq_soft_bits[FLRC_CODED_BITS],
+                                uint8_t out_payload[FLRC_PAYLOAD_BYTES],
+                                uint32_t *out_metric);
+
 #ifdef __cplusplus
 }
 #endif

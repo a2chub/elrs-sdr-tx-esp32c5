@@ -28,12 +28,12 @@
 | **M4. FLRC 5 MS/s 位相計画 (`plan_5m`)** | `1,570 µs` (一括) | `396 µs` | **`150 µs`（フル）/ `110 µs`（テール）**（7-tap 128-LUT） | **3.6x 高速化** |
 | **M4'. 40 MS/s LUT 展開 (`expand_tail`)** | — | `353 µs` | **`328 µs`**（SRAM Block 2 定数プレフィックスキャッシュ併用） | **PASS** |
 | **M5a. TX → RX 半二重切替 (`tx_to_rx_fast`)** | `928 µs` | `752 µs` | **`452 µs`**（`phy_start_tx_tone_step(0)` + `phy_txcal_work_mode` + PBUS） | **2.1x 高速化** |
-| **M5b. RX → TX 半二重復帰 (`rx_to_tx_fast`)** | `1,069 µs` | `1,057 µs` | **`39 µs`**（同周波数時 PLL 変更 0 回！） | **27.2x 高速化** |
-| **M5c. 4 MS/s RX 捕捉 (1,920 samples)** | `601 µs` (2,400) | `550 µs` (2,200) | **`482 µs`**（理論 `480.0 µs`, Air65 II Sync `279..520` 全包含） | **PASS** |
-| **M5d. 4 MS/s FLRC RX 復調** | `48,479 µs` | `3,364 µs` | **`789 µs`（空振り）/ `1,490 µs`（ヒット復調）**（遅延 `atan2` + LUT POPCNT + 32-butterfly IRAM Viterbi） | **初期比 61x / 直前比 4.3x** |
+| **M5b. RX → TX 半二重復帰 (`rx_to_tx_fast`)** | `1,069 µs` | `1,057 µs` | **`57 µs`**（`phy_pbus_xpd_rx_off` + 同周波数 PLL 無変更復帰！） | **18.8x 高速化** |
+| **M5c. 4 MS/s RX 捕捉 (2,000 samples)** | `601 µs` (2,400) | `550 µs` (2,200) | **`500 µs`**（割り込み許可・USB SOF 無停止、Sync 最大 640 全包含） | **PASS** |
+| **M5d. 4 MS/s FLRC RX 復調 (128-state MLSD)** | `48,479 µs` | `3,364 µs` | **`887 µs`（空振り）/ `2,610 µs`（128-state 統合 MSK+Viterbi MLSD ヒット）** | **復調率 10%→100% (10/10 実測)** |
 | **M6. ホスト C11 単体テスト** | 6/6 PASS | 6/6 PASS | **ALL 6 HOST TEST SUITES PASSED** | **PASS (6/6)** |
-| **M7a. `TLM 1:2` 連続運転 (5.15s 実測)** | — | `rx_cap=13 Hz`, `overrun=100%` | **`slots=5,153`, `overrun=0` (0.00%), `rx_cap=1,288` (`250.0 Hz`!)** | **19.2x / 0 Overrun** |
-| **M7b. `FX` 100 Hz 制御＋`TLM 1:2` 並行 (3s)** | — | — | `HELLO_ACK`/`INFO`/`ACTIVE`, 258 フレーム欠損 0, `rx_cap=244 Hz`, `overrun=2/3,368` (0.06%), `STOP`→CLI 自動復帰 | **PASS** |
+| **M7a. `TLM 1:2` 無負荷連続運転 (5.15s 実測)** | — | `rx_cap=13 Hz`, `overrun=100%` | **`slots=5,153`, `overrun=0` (0.00%), `rx_cap=1,288` (`250.0 Hz`)** | **19.2x / 0 Overrun** |
+| **M7b. Air65 II 実機 `FX` 操縦＋`TLM 1:2` IMU (5.5s)** | — | `imu=0.015 Hz` (2/136s) | **`flrc_ok=499/993 (50.3%, 90.7 pkt/s)`, `crc14_err=0`, `crsf_rx=166 (30.2 Hz)`, `imu_rx=94 (17.1 Hz)`, `att_rx=24`, `batt_rx=24`, `lq=76`, `rssi=-34 dBm`** | **IMU 受信レート 1,000x 超改善 / PASS** |
 
 ---
 
@@ -48,14 +48,20 @@
   * `IFMODE=OFFSET`（通常チャネル: `LO = ch_MHz - 1`, `IF = +1.4 MHz` / 低端 `2400.4, 2401.4 MHz`: `LO = ch_MHz + 2`, `IF = -1.6 MHz`）
   * `IQINV=0`, `SCALE=15`, `DAC_PEAK=320`, `PREAMBLE=16`, `CRCQUIRK=0`, `CFO=0`, `POWER=0`（最小安全出力）
   * テレメトリ比: **`TLM 1:2`**
-* **実機確認結果**:
-  * `TXSTART` から即座にオンエアロックし、Betaflight FC の `MSP_RC` がフェイルセーフ値から安全中立値 `[1500, 1500, 1500, 1022, 1000, 1508, 1508, 1508]` へ遷移・維持（**`lq=97`, `rssi=-31 dBm`**）。
-  * 双方向 `TLM 1:2` で機体からの 2.4 GHz FLRC 返信バーストを復調し、**`tlm_rx=342` (`crc14_err=0`)** を達成。
-  * ELRS 4.x `StubbornReceiver` により、以下の CRSF テレメトリフレームをすべて CRC-8 検証付きでオンエア復元しました：
-    * **CRSF `0x13`**（カスタム圧縮 Raw IMU: 8-bit seq + 3×14-bit Gyro + 3×12-bit Accel）
-    * **CRSF `0x1E`**（Betaflight Attitude: Pitch / Roll / Yaw）
-    * **CRSF `0x08`**（Battery: 電圧 / 電流）
-    * **CRSF `0x21`**（FlightMode: `"ACRO"`）
+* **実機エンドツーエンド確認結果（BetaFPV Air65 II / 5.5 秒間 `FX` 操縦＋双方向 `TLM 1:2` 実測）**:
+  * **リアルタイム RC 操縦追従（Betaflight `MSP_RC` 実測・DISARM 厳守）**:
+    * 中立: `[1500, 1500, 1500, 1022, 1000, 1508, 1508, 1508]`
+    * `FX` スティック偏向 (`Roll=+250, Pitch=-200, Yaw=+150, Thr=-512`): **`[1743, 1305, 1646, 1023, 1000, 1508, 1508, 1508]`**（1 µs 精度でリアルタイム反映）
+    * `FX STOP` 直後: **`[1500, 1500, 1500, 1022, 1000, 1508, 1508, 1508]`**（即座に安全中立へ復帰）
+  * **128-state 統合 MSK+Viterbi MLSD による復調率の劇的改善**:
+    * 従来の差動 MSK ハード判定（1 bit 誤りで後続全ビット反転）では実機オンエア 10 枚スナップで `1/10 (10%)` だった復調率が、生 FM 弁別器ソフト値を直接復号する **128-state 統合 MSK + K=7 CR 1/2 Viterbi MLSD**（`flrc_decode_f1000_msk_soft`）により **`10/10 (100.0%)`** へ飛躍的に向上しました。
+  * **オンエア双方向テレメトリ実測値（5.5 秒間, `lq=76`, `rssi=-34 dBm`）**:
+    * `flrc_ok = 499 / 993`（**`90.7 pkt/s`**, `crc14_err = 0`）
+    * `crsf_rx = 166`（**`30.2 CRSF/s`**）
+    * **CRSF `0x13`**（カスタム圧縮 Raw IMU）: **`imu_rx = 94`（`17.1 Hz`）** — PC 側実測例: `gyro=(+0.0,+0.2,+0.0)dps acc=(-0.02,+0.01,-1.01)g`
+    * **CRSF `0x1E`**（Betaflight Attitude）: **`att_rx = 24`（`4.4 Hz`）** — PC 側実測例: `pitch=+1.2deg roll=-0.7deg yaw=+41.0deg`
+    * **CRSF `0x08`**（Battery）: **`batt_rx = 24`（`4.4 Hz`）**
+    * **CRSF `0x21`**（FlightMode）: `"ACRO"` 復調確認
 
 ---
 

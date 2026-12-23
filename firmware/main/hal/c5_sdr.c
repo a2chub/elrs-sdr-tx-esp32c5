@@ -64,6 +64,7 @@ extern void phy_set_chanfreq(unsigned int mhz, unsigned int mode);
 extern void phy_set_rf_freq_offset(unsigned int xtal, unsigned int mhz, int khz);
 extern void phy_pbus_workmode(void);
 extern void phy_pbus_xpd_rx_on(unsigned int en);
+extern void phy_pbus_xpd_rx_off(void);
 extern void phy_pbus_xpd_tx_off(void);
 extern void phy_set_rxclk_en(unsigned int en);
 extern void phy_txcal_work_mode(void);
@@ -264,7 +265,9 @@ int c5_sdr_rx_to_tx_fast(uint32_t lo_mhz, int32_t offset_khz, uint8_t power_step
         s_state.current_fofs_khz = offset_khz;
     }
 
-    /* Fast half-duplex RX -> TX return (mirrors wifiscwout TX path without rftest_set_chan/printf) */
+    /* Fast half-duplex RX -> TX return: release RX front-end first so T/R switch flips to TX! */
+    phy_pbus_xpd_rx_off();
+    phy_set_rxclk_en(0U);
     phy_txcal_debuge_mode_new();
     int8_t att_s = (int8_t)(phy_set_chan_interp(&phy_param[PHY_PARAM_TXATT_OFF], chan_mhz) + backoff + 32);
     int att = (att_s < 0) ? 0 : (int)(uint8_t)att_s;
@@ -466,7 +469,9 @@ int c5_sdr_rx_capture(c5_sdr_rx_rate_e rate, size_t count, uint32_t *elapsed_us_
     mmio_write(DUMP_CTRL_REG, ctrl);
     mmio_write(DUMP_CTRL_REG, ctrl | DUMP_CTRL_TRIGGER);
     mmio_write(DUMP_CTRL_REG, ctrl);
+    portEXIT_CRITICAL(&mux);
 
+    /* Bank 1 is statically reserved via sram_guard.ld, so IRQs (USB SOF/tick) stay enabled during capture! */
     bool done = false;
     int64_t elapsed = 0;
     const int64_t timeout_us = 20000;
@@ -475,6 +480,7 @@ int c5_sdr_rx_capture(c5_sdr_rx_rate_e rate, size_t count, uint32_t *elapsed_us_
         elapsed = esp_timer_get_time() - t0;
     } while (!done && elapsed < timeout_us);
 
+    portENTER_CRITICAL(&mux);
     dump_disarm_bank1(saved_usage);
     portEXIT_CRITICAL(&mux);
 

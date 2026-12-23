@@ -32,12 +32,14 @@
 
 ## 主な達成実績（実機検証済み）
 
-* **ExpressLRS 4.1 F1000 オンエアロック実証**: BetaFPV Air65 II（内蔵 SX1280, ELRS 4.1）に対し、外部 RF チップなしの ESP32-C5 単体で **`lq=97` / `rssi=-31 dBm`** の安定ロック・操縦出力を確認。
-* **双方向 `TLM 1:2` IMU テレメトリ実機復調**: 機体から返送される 2.4 GHz FLRC 電波を ESP32-C5 側で復調し、カスタム **CRSF `0x13`（Raw IMU）** および標準 Betaflight **CRSF `0x1E`（Attitude） / `0x08`（Battery） / `0x21`（FlightMode）** の CRC-8 完全復元を確認。
-* **超高速・ゼロオーバーラン半二重パイプライン**:
-  * RX → TX 復帰: **`39 µs`**（同一チャネル PLL 無変更復帰、`1,062 µs` から **27.2 倍高速化**）
-  * FLRC RX 復調: **`789 µs`**（遅延 `atan2` + 32-butterfly IRAM Viterbi、初期比 **61 倍高速化**）
-  * `TLM 1:2` 連続運転: **オーバーラン 0.00% (`0 / 5,153 slots`) かつ 250 Hz 連続テレメトリ捕捉復調**を達成。
+* **ExpressLRS 4.1 F1000 オンエアロック＆リアルタイム操縦実証**: BetaFPV Air65 II（内蔵 SX1280, ELRS 4.1）に対し、外部 RF チップなしの ESP32-C5 単体で安定ロック（`lq=76–97`, `rssi=-31..-34 dBm`）および `FX` 100 Hz 操縦（Roll/Pitch/Yaw の `MSP_RC` リアルタイム追従と `STOP` 即時中立復帰）を確認。
+* **128-state 統合 MSK+Viterbi MLSD による双方向 `TLM 1:2` IMU テレメトリ**:
+  * 差動 MSK のエラー伝播を数学的に根絶する 128-state 統合 MLSD（`flrc_decode_f1000_msk_soft`）を実装し、実機オンエアスナップ復調率を **10% → 100% (10/10)** へ向上。
+  * 実機 5.5 秒連続 `FX` セッションで **`90.7 pkt/s` (`crc14_err=0`)・`30.2 CRSF/s`・カスタム Raw IMU (`0x13`) `17.1 Hz`・Attitude (`0x1E`) `4.4 Hz`・Battery (`0x08`) `4.4 Hz`** のリアルタイム PC 受信を達成。
+* **超高速半二重 SDR パイプライン**:
+  * RX → TX 復帰: **`57 µs`**（`phy_pbus_xpd_rx_off` + 同一チャネル PLL 無変更復帰、`1,062 µs` から **18.8 倍高速化**）
+  * TX 5 MS/s 位相計画: **`110 µs`**（7-tap 128-LUT + SRAM Block 2 プレフィックスキャッシュ）
+  * 4 MS/s RX 復調: **`887 µs`**（空振り・遅延 `atan2` + LUT POPCNT、初期比 **54 倍高速化**）
 
 ---
 
