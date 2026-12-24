@@ -31,7 +31,7 @@
 #define DEFAULT_DAC_SCALE    15U /* Verified on-air ELRS 4.1 F1000 lock against SX1280 */
 #define DEFAULT_AGC_PRE_BITS 16U /* Verified on-air (395.4 us burst, max TLM turnaround margin) */
 #ifndef ELRS_DEFAULT_TLM_RATIO
-#define ELRS_DEFAULT_TLM_RATIO ELRS4_TLM_1_2
+#define ELRS_DEFAULT_TLM_RATIO ELRS4_TLM_1_128 /* ExpressLRS 4.x F1000 official standard (~992 Hz RC + std TLM) */
 #endif
 #define NVS_NAMESPACE        "elrs_sdr"
 #define NVS_KEY_UID          "uid"
@@ -615,9 +615,10 @@ static void rf_scheduler_task(void *arg)
                 rc = c5_sdr_tx_retune_fast(lo_mhz, lo_fofs_khz);
             }
 
-            /* Use any slack > 180 us before the exact 1 ms TX grid to advance pending RX demod */
-            if (s_rx_job.pending && (next_slot_us - esp_timer_get_time()) > 180) {
-                step_rx_demod_until(next_slot_us - 150);
+            /* Use any slack > 140 us before the exact 1 ms TX grid to advance pending RX demod
+             * (critical for standard TLM 1:128 where non-hop TX slots have ~520 us slack!) */
+            if (s_rx_job.pending && (next_slot_us - esp_timer_get_time()) > 140) {
+                step_rx_demod_until(next_slot_us - 80);
             }
 
             /* Pace precisely to 1000 us F1000 slot grid */
