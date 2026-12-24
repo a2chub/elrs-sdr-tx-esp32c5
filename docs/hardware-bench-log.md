@@ -1,3 +1,5 @@
+> **言語 / Language**: **日本語 (Primary)** | [English](en/hardware-bench-log.md)
+
 # ESP32-C5 実機ベンチ計測ログ
 
 本ドキュメントには、実機 ESP32-C5HF4（`/dev/cu.usbmodem112401`）上で実施したビルド・書き込み・タイミング実測・超高速化ベンチマーク・SX1280 実機オンエア接続（ExpressLRS 4.1 F1000 / `TLM 1:2` IMU テレメトリ）および `FX` 100 Hz 制御セッションの検証結果を記録します。

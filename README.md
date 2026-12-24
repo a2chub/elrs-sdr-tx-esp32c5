@@ -1,3 +1,5 @@
+> **言語 / Language**: **日本語 (Primary)** | [English](README.en.md)
+
 # elrs-sdr-tx-esp32c5
 
 **ESP32-C5 単体チップ（SX1280 なし）** の内蔵 2.4 GHz 無線フロントエンドをソフトウェア無線（SDR）として駆動し、**ExpressLRS 4.x F1000（FLRC 650 kbps / 1000 Hz）送信機** および **IMU テレメトリ受信・転送機能** を実現するファームウェアおよびホストツール群です。
@@ -8,17 +10,33 @@
 
 ---
 
+## ブランチ構成（テレメトリ頻度バリエーション）
+
+| ブランチ | 既定テレメトリ比 | 用途 |
+|---|---|---|
+| **`main`**（標準版） | **`TLM 1:128`**（ExpressLRS 4.x F1000 公式標準・約 992 Hz RC 送信＋標準テレメトリ） | 最大の操縦パケットレート（~992 Hz）と標準テレメトリ（LinkStats / Battery / Attitude 等）を両立する標準 F1000 送信機。 |
+| **`custom/tlm-1-2-imu`**（高頻度テレメトリ カスタム版） | **`TLM 1:2`**（500 Hz RC 送信＋250 Hz テレメトリ受信スロット） | カスタム CRSF `0x13` Raw IMU の高頻度リアルタイム受信向けカスタマイズ版（BetaFPV Air65 II 実機で ~17 Hz 連続受信実証済み）。 |
+
+> [!TIP]
+> 実行時 CLI コマンド（`TLM 1:128`, `TLM 1:8`, `TLM 1:2`, `TLM OFF` 等）またはビルド時マクロ `-DELRS_DEFAULT_TLM_RATIO=...` でもテレメトリ比を自由に切り替えられます。
+
+---
+
 ## プロジェクト構成
 
 ```text
 .
-├── README.md                    # 本ドキュメント
-├── docs/                        # 設計仕様・計測記録
+├── LICENSE                      # GNU General Public License v3.0 (GPL-3.0-only)
+├── NOTICE                       # 著作権表示 (Copyright (C) 2026 a2c / a2chub)
+├── README.md                    # 本ドキュメント（日本語・主）
+├── README.en.md                 # 英語版 README
+├── docs/                        # 設計仕様・計測記録（日本語・主）
 │   ├── architecture.md          # システム構成・ESP32-C5 SDR ハードウェア設計・SRAM 配置
 │   ├── elrs4-f1000-spec.md      # ExpressLRS 4.x F1000 (FLRC 650kbps CR1/2) / OTA4 / FHSS 仕様
 │   ├── usb-protocol-spec.md     # USB 制御プロトコル (fpvbot-txbridge 準拠) および CRSF IMU テレメトリ仕様
 │   ├── safety-and-rf.md         # 電波法配慮・出力キャップ・フェイルセーフ設計
-│   └── hardware-bench-log.md    # ESP32-C5 実機計測ログ・検証結果
+│   ├── hardware-bench-log.md    # ESP32-C5 実機計測ログ・検証結果
+│   └── en/                      # 英語版ドキュメント一式
 ├── firmware/                    # ESP-IDF v5.5.4 (ESP32-C5) ファームウェア
 │   └── main/
 │       ├── core/                # ハードウェア非依存プロトコル・変復調コア (C11)
@@ -88,6 +106,15 @@ uv run --directory tools python elrs_sdr_tool.py info --port /dev/cu.usbmodem112
 uv run --directory tools python elrs_sdr_tool.py phrase --port /dev/cu.usbmodem112401 "your-binding-phrase"
 uv run --directory tools python elrs_sdr_tool.py bench --port /dev/cu.usbmodem112401
 ```
+
+---
+
+## ライセンスと著作権
+
+Copyright (C) 2026 **a2c (a2chub)**. All rights reserved under the license terms below.
+
+本プロジェクトは **GNU General Public License v3.0 (`GPL-3.0-only`)** のもとで公開されます（詳細は [LICENSE](LICENSE) および [NOTICE](NOTICE) を参照）。
+ExpressLRS・ChiplessLRS・zsdr と同一の GPL-3.0 ライセンスを採用しており、**著作権は著作者に帰属し放棄されません**。再配布や改変物の配布には著作権表示の保持および同一ライセンス（GPL-3.0）でのソースコード公開が必要です。
 
 ---
 

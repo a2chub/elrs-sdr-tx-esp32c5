@@ -30,6 +30,9 @@
 #define DEFAULT_DAC_PEAK     320U
 #define DEFAULT_DAC_SCALE    15U /* Verified on-air ELRS 4.1 F1000 lock against SX1280 */
 #define DEFAULT_AGC_PRE_BITS 16U /* Verified on-air (395.4 us burst, max TLM turnaround margin) */
+#ifndef ELRS_DEFAULT_TLM_RATIO
+#define ELRS_DEFAULT_TLM_RATIO ELRS4_TLM_1_2
+#endif
 #define NVS_NAMESPACE        "elrs_sdr"
 #define NVS_KEY_UID          "uid"
 #define RX_JOB_MAX_SAMPLES   2200U
@@ -999,7 +1002,7 @@ void app_main(void)
     if (!nvs_load_uid(uid)) {
         elrs4_uid_from_phrase("elrs-sdr-c5-bench", uid);
     }
-    elrs4_tx_init(&s_elrs, uid, ELRS4_TLM_1_2);
+    elrs4_tx_init(&s_elrs, uid, ELRS_DEFAULT_TLM_RATIO);
 
     /* Allocate shared TX plan, RX capture buffer, and SRAM2 TX prefix cache */
     s_tx_plan = (flrc_tx_plan_t *)malloc(sizeof(flrc_tx_plan_t));

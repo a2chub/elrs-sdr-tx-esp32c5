@@ -1,3 +1,5 @@
+> **言語 / Language**: **日本語 (Primary)** | [English](en/safety-and-rf.md)
+
 # 安全設計・RF 出力管理・フェイルセーフ
 
 本プロジェクトは「無線送信（SDR TX）」および「実機ドローン制御（ExpressLRS）」の両面に関わるため、設計段階からフェイルセーフと RF 安全制約を組み込みます。

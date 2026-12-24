@@ -1,3 +1,5 @@
+> **言語 / Language**: **日本語 (Primary)** | [English](en/usb-protocol-spec.md)
+
 # USB 制御プロトコルおよび IMU テレメトリ仕様
 
 本プロジェクトの USB-Serial/JTAG インターフェースは、`fpvbot-txbridge` の安全制御プロトコル（`FX` フレーム）および `fpvbotDigital` の高頻度 CRSF IMU テレメトリ仕様（Type `0x13` + 受信時刻 Type `0x77`）に準拠し、さらに開発・保守用のテキスト CLI モードを併設します。

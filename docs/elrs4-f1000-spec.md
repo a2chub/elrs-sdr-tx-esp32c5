@@ -1,3 +1,5 @@
+> **言語 / Language**: **日本語 (Primary)** | [English](en/elrs4-f1000-spec.md)
+
 # ExpressLRS 4.x F1000 物理層・OTA4・FHSS・双方向テレメトリ仕様
 
 本ドキュメントは、ExpressLRS `4.x-maint` ソースコードおよび Semtech SX1280 / LR2021 仕様に基づき、本プロジェクトが実装するビット単位のプロトコル仕様を定義します。

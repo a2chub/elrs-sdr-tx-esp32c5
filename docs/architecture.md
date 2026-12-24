@@ -1,3 +1,5 @@
+> **言語 / Language**: **日本語 (Primary)** | [English](en/architecture.md)
+
 # システムアーキテクチャ・ESP32-C5 SDR ハードウェア設計
 
 本ドキュメントは、ESP32-C5 単体チップで ExpressLRS 4.x F1000（FLRC 650 kbps）送信機および双方向 IMU テレメトリを実現するためのソフトウェア・ハードウェア設計を定義します。
